@@ -103,4 +103,4 @@ after each fetch.
 
 ## License
 
-MIT License. Copyright (c) 2026 Paul Richeson. See `LICENSE`.
+MIT License. Copyright (c) 2026 Paul Richeson <paulr@sdf.org>. See `LICENSE`.
