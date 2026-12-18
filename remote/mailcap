@@ -1,0 +1,5 @@
+# mailhop: how NeoMutt shows HTML.
+# Opened from the attachment list (v, then Enter): read the HTML in w3m, links and all.
+text/html; w3m -I %{charset} -T text/html %s; needsterminal; nametemplate=%s.html
+# Shown inline in the message: HTML flattened to plain text.
+text/html; w3m -I %{charset} -T text/html -dump -cols 78 -o display_link_number=1 %s; copiousoutput; nametemplate=%s.html

@@ -1,0 +1,59 @@
+# mailhop: NeoMutt on the mail host, set up to read mail as plain text.
+# Installed to ~/.config/mailhop/neomuttrc there; it touches no other dotfile.
+
+# --- The mailbox: the same spool that mail and elm read --------------------
+set mbox_type = mbox
+set spool_file = "$MAIL"
+set folder = "~/mail"
+set record = "~/.config/mailhop/sent.mbox"   # moved to the Mac by mailhop fetch
+set move = no                       # leave read mail where it is
+set mark_old = no
+
+# --- Who you are when you send --------------------------------------------
+source ~/.config/mailhop/identity   # real_name and from: written by mailhop install
+set use_from = yes
+set sendmail = "/usr/sbin/sendmail -oem -oi"
+
+# --- Writing: nano with US-English spell check -----------------------------
+# In nano: Ctrl-T checks spelling. In the send screen: press i to check again.
+set editor = "nano --speller='aspell --lang=en_US -c' --fill=72 --breaklonglines"
+set ispell = "aspell --lang=en_US -c"
+set edit_headers = no
+set fast_reply = yes
+set include = yes
+set forward_format = "Fwd: %s"
+
+# --- Reading: plain text first, HTML turned into text ---------------------
+alternative_order text/plain text/enriched text/html
+auto_view text/html
+set mailcap_path = "~/.config/mailhop/mailcap"
+set implicit_auto_view = yes
+# Drop the "[-- Autoview --]" and "[-- Type: --]" banner lines and squeeze blank runs.
+set display_filter = 'sed -e "/^\[-- Autoview/d" -e "/^\[-- Type: /d" -e "/^\[-- Attachment #1/d" | cat -s'
+
+# Show only the headers a person reads.
+ignore *
+unignore from: to: cc: date: subject:
+hdr_order from: to: cc: date: subject:
+
+# --- The list of messages ---------------------------------------------------
+set sort = reverse-date             # newest at the top
+set index_format = "%4C %Z  %{%b %d}  %-22.22F  %s"
+set date_format = "%a %b %d %Y  %I:%M %p"
+set pager_index_lines = 6           # see the list above the message
+set pager_stop = yes
+set menu_scroll = yes
+set tilde = yes
+set markers = no
+set smart_wrap = yes
+set wrap = 80
+set sleep_time = 0
+set delete = ask-yes
+set quit = ask-yes
+set help = yes
+
+# --- A few plain keys -------------------------------------------------------
+# Space pages down, - pages up, Enter opens, q goes back.
+# v lists attachments; s saves one (on the host); m writes new mail; r replies.
+bind pager <Up> previous-line
+bind pager <Down> next-line

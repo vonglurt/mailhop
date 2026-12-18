@@ -1,0 +1,55 @@
+#!/usr/bin/env perl
+# mailhop-take: move mail out of a mailbox into an outbox, safely, on the mail host.
+#   mailhop-take SOURCE OUTBOX [SOURCE OUTBOX ...]
+# For each pair: lock SOURCE the way mail delivery does (SOURCE.lock dotlock
+# and flock), append everything to OUTBOX and sync it to disk, check that it
+# all arrived, then empty SOURCE in place (same file, so mail being delivered
+# while we wait is never lost). Prints "SOURCE BYTES" for each pair.
+use strict; use warnings;
+use Fcntl qw(:DEFAULT :flock SEEK_END);
+use IO::Handle;
+
+sub dotlock {
+    my ($path) = @_;
+    my $lock = "$path.lock";
+    for my $try (1 .. 60) {
+        if (sysopen(my $fh, $lock, O_WRONLY | O_CREAT | O_EXCL, 0600)) { close $fh; return $lock }
+        die "mailhop-take: cannot create $lock: $!\n" unless $!{EEXIST};
+        sleep 1;
+    }
+    die "mailhop-take: $lock is held by someone else; try again later\n";
+}
+
+die "usage: mailhop-take SOURCE OUTBOX [...]\n" if !@ARGV || @ARGV % 2;
+umask 077;
+while (my ($src, $out) = splice(@ARGV, 0, 2)) {
+    if (!-e $src || -z $src) { print "$src 0\n"; next }
+    my $lock = dotlock($src);
+    my $ok = eval {
+        open(my $in, '+<', $src) or die "open $src: $!\n";
+        flock($in, LOCK_EX) or die "flock $src: $!\n";
+        binmode $in;
+        local $/; my $data = <$in>; $data = '' unless defined $data;
+        my $n = length $data;
+        if ($n) {
+            open(my $o, '>>', $out) or die "open $out: $!\n";
+            flock($o, LOCK_EX) or die "flock $out: $!\n";
+            binmode $o;
+            my $before = -s $o;
+            print {$o} $data or die "write $out: $!\n";
+            $o->flush or die "flush $out: $!\n";
+            $o->sync  or die "sync $out: $!\n";
+            my $after = (stat $o)[7];
+            die "mailhop-take: $out grew by " . ($after - $before) . ", expected $n; $src left as it was\n"
+                unless $after - $before == $n;
+            close $o or die "close $out: $!\n";
+            truncate($in, 0) or die "truncate $src: $!\n";
+            $in->sync;
+        }
+        close $in;
+        print "$src $n\n";
+        1;
+    };
+    unlink $lock;
+    die $@ unless $ok;
+}

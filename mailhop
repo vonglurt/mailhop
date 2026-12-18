@@ -1,0 +1,614 @@
+#!/usr/bin/env python3
+"""mailhop: mail from a Unix shell account, read on this Mac as plain text.
+
+  mailhop                         fetch new mail, then list the inbox
+  mailhop fetch                   move new mail to this Mac (the host keeps no copy)
+  mailhop list [sent|old]         list what is on this Mac, newest first (* = unread)
+  mailhop read [sent|old]         fetch new mail, then show the oldest unseen message
+  mailhop read N [sent|old]       show message N again
+  mailhop save N [sent|old]       save message N's attachments to ~/Downloads
+  mailhop view N [K]              draw message N's pictures (or picture K) in the terminal
+  mailhop view N --preview        open them full size in Preview instead
+  mailhop reply N                 reply to message N (written and sent on the mail host)
+  mailhop send [ADDRESS]          write a new message (written and sent on the mail host)
+  mailhop open                    open NeoMutt on the mail host itself
+  mailhop setup USER@HOST "Name"  say which host and who you are (once)
+  mailhop install                 copy the settings in remote/ to the mail host
+
+Mail is kept in ~/Mail/mailhop/inbox, sent and old (mail elm read on the host), one
+.eml file a message (Mail.app and Quick Look open them too), plus the raw download in
+raw/. Settings: ~/.config/mailhop/config (mailhop setup writes it).
+"""
+import email
+import email.policy
+import email.utils
+import hashlib
+import html
+import html.parser
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CONFIG = Path.home() / ".config" / "mailhop" / "config"
+
+
+def read_config():
+    """~/.config/mailhop/config: lines of `key = value` (host, name, from, store)."""
+    conf = {}
+    if CONFIG.exists():
+        for line in CONFIG.read_text().splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                conf[k.strip()] = v.strip()
+    return conf
+
+
+CONF = read_config()
+HOST = os.environ.get("MAILHOP_HOST") or CONF.get("host", "")
+STORE = Path(os.path.expanduser(os.environ.get("MAILHOP_STORE") or
+                                CONF.get("store", "~/Mail/mailhop")))
+SEEN = STORE / ".seen"
+RDIR = ".config/mailhop"  # on the mail host, relative to home
+RC = f"~/{RDIR}/neomuttrc"
+SSH = ["ssh", "-o", "ServerAliveInterval=60"]
+UTF8 = "LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8"
+# Each pair: a mailbox on the mail host, and the outbox it is moved into before download.
+BOXES = {
+    "inbox": ('"$MAIL"', f"~/{RDIR}/out-inbox.mbox"),
+    "sent": (f"~/{RDIR}/sent.mbox", f"~/{RDIR}/out-sent.mbox"),
+    # Mail that elm and `mail` saved after you read it on the mail host.
+    "old": ("~/mbox", f"~/{RDIR}/out-old.mbox"),
+}
+
+
+def die(msg, code=1):
+    print(f"mailhop: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def need_host():
+    if not HOST:
+        die("no mail host set. Run once:  mailhop setup USER@HOST \"Your Name\"", 2)
+
+
+def remote(cmd, capture=True):
+    need_host()
+    r = subprocess.run(SSH + [HOST, cmd], capture_output=capture, text=True)
+    if r.returncode != 0:
+        die(f"on {HOST}: {(r.stderr or '').strip() or 'command failed'}")
+    return r.stdout
+
+
+# ---------------------------------------------------------------- fetching
+
+def split_mbox(data):
+    """Split mbox bytes into (from_line, message_bytes) pairs."""
+    msgs, cur, from_line = [], [], None
+    prev_blank = True
+    for line in data.splitlines(keepends=True):
+        if line.startswith(b"From ") and prev_blank:
+            if from_line is not None:
+                msgs.append((from_line, cur))
+            from_line, cur = line, []
+        elif from_line is not None:
+            cur.append(line)
+        prev_blank = line in (b"\n", b"\r\n")
+    if from_line is not None:
+        msgs.append((from_line, cur))
+    out = []
+    for fl, lines in msgs:
+        if lines and lines[-1] in (b"\n", b"\r\n"):  # the separator before the next From
+            lines = lines[:-1]
+        out.append((fl, b"".join(lines)))
+    return out
+
+
+def msg_time(raw, from_line):
+    m = email.message_from_bytes(raw, policy=email.policy.compat32)
+    try:
+        return email.utils.parsedate_to_datetime(m["Date"]).astimezone(timezone.utc)
+    except Exception:
+        pass
+    try:  # "From addr Thu Dec 17 04:00:28 2026"
+        return datetime.strptime(" ".join(from_line.decode("ascii", "replace").split()[2:7]),
+                                 "%a %b %d %H:%M:%S %Y").replace(tzinfo=timezone.utc)
+    except Exception:
+        return datetime.now(timezone.utc)
+
+
+def private_dirs(*dirs):
+    for d in (STORE,) + dirs:
+        d.mkdir(parents=True, exist_ok=True)
+        d.chmod(0o700)
+
+
+def store_messages(mbox_bytes, folder):
+    private_dirs(folder)
+    new = 0
+    for from_line, raw in split_mbox(mbox_bytes):
+        h = hashlib.sha256(raw).hexdigest()[:12]
+        if list(folder.glob(f"*-{h}.eml")):
+            continue  # already here from an earlier fetch
+        name = f"{msg_time(raw, from_line):%Y%m%d-%H%M%S}-{h}.eml"
+        tmp = folder / f".{name}.tmp"
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        tmp.rename(folder / name)
+        new += 1
+    return new
+
+
+def cmd_fetch(quiet=False):
+    pairs = " ".join(f"{src} {out}" for src, out in BOXES.values())
+    outs = " ".join(Path(out).name for _, out in BOXES.values())
+    report = remote(
+        f"test -x ~/{RDIR}/mailhop-take || {{ echo 'run: mailhop install' >&2; exit 1; }}; "
+        f"~/{RDIR}/mailhop-take {pairs} >/dev/null && cd ~/{RDIR} && "
+        f"for f in {outs}; do test -s $f && openssl dgst -sha256 -r $f; done; true")
+    hashes = {}
+    for line in report.split("\n"):
+        if line.strip():
+            digest, name = line.split()
+            hashes[name.lstrip("*")] = digest
+    private_dirs(STORE / "raw")
+    os.umask(0o077)
+    total = {}
+    for box, (_, out) in BOXES.items():
+        name = Path(out).name
+        if name not in hashes:
+            continue
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        local = STORE / "raw" / f"{stamp}-{box}.mbox"
+        r = subprocess.run(["scp", "-q", f"{HOST}:{RDIR}/{name}", str(local)])
+        if r.returncode != 0:
+            die(f"download of {box} failed; it is still safe on the mail host")
+        data = local.read_bytes()
+        if hashlib.sha256(data).hexdigest() != hashes[name]:
+            die(f"download of {box} did not match the host's checksum; it is still safe on the mail host")
+        n_msgs = len(split_mbox(data))
+        if n_msgs == 0:
+            die(f"{box} download held no messages; left on the mail host for a look")
+        total[box] = store_messages(data, STORE / box)
+        # Only now, with every message saved here, delete the host's copy, and only
+        # if it is still exactly what was downloaded.
+        remote(f"cd ~/{RDIR} && test \"$(openssl dgst -sha256 -r {name} | cut -d' ' -f1)\" = "
+               f"{hashes[name]} && rm -f {name}; true")
+    if not quiet:
+        if total:
+            print("Fetched: " + ", ".join(f"{n} {b}" for b, n in total.items()) +
+                  "  (removed from the mail host)")
+        else:
+            print("No new mail.")
+    return total
+
+
+# ---------------------------------------------------------------- reading
+
+def box_of(args):
+    """The folder named in the arguments: inbox (the default), sent or old."""
+    return next((a for a in args if a in BOXES), "inbox")
+
+
+def messages(box="inbox"):
+    folder = STORE / box
+    items = []
+    for p in folder.glob("*.eml") if folder.exists() else []:
+        with open(p, "rb") as f:
+            m = email.message_from_binary_file(f, policy=email.policy.default)
+        items.append((p.name, p, m))
+    items.sort(key=lambda t: t[0], reverse=True)  # names start with the UTC date
+    return [(p, m) for _, p, m in items]
+
+
+def seen():
+    return set(SEEN.read_text().split()) if SEEN.exists() else set()
+
+
+def mark_seen(path):
+    STORE.mkdir(parents=True, exist_ok=True)
+    with open(SEEN, "a") as f:
+        f.write(path.name + "\n")
+
+
+def hdr(m, name):
+    try:
+        v = m.get(name)
+        return str(v) if v is not None else ""
+    except Exception:
+        return ""
+
+
+def short_from(m):
+    name, addr = email.utils.parseaddr(hdr(m, "From"))
+    return name or addr or "?"
+
+
+def local_date(m, fmt):
+    try:
+        return email.utils.parsedate_to_datetime(hdr(m, "Date")).astimezone().strftime(fmt)
+    except Exception:
+        return ""
+
+
+def cmd_list(box="inbox"):
+    msgs = messages(box)
+    if not msgs:
+        print(f"No messages in {STORE / box}")
+        return
+    (STORE / f".list-{box}").write_text("\n".join(p.name for p, _ in msgs) + "\n")
+    s = seen()
+    width = shutil.get_terminal_size((100, 20)).columns
+    for i, (p, m) in enumerate(msgs, 1):
+        who = "to " + hdr(m, "To") if box == "sent" else short_from(m)
+        line = (f"{'*' if p.name not in s else ' '}{i:4}  {local_date(m, '%b %d'):6}  "
+                f"{who[:24]:24}  {hdr(m, 'Subject')}")
+        print(line[:width - 1])
+
+
+class _Text(html.parser.HTMLParser):
+    """Fallback HTML to text, used only when lynx is missing."""
+    BLOCK = {"p", "div", "br", "tr", "li", "h1", "h2", "h3", "h4", "table", "blockquote"}
+
+    def __init__(self):
+        super().__init__()
+        self.out, self.skip = [], 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("style", "script", "head"):
+            self.skip += 1
+        elif tag in self.BLOCK:
+            self.out.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in ("style", "script", "head"):
+            self.skip = max(0, self.skip - 1)
+        elif tag in self.BLOCK:
+            self.out.append("\n")
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.out.append(re.sub(r"[ \t\r\n]+", " ", data))
+
+
+def html_to_text(src):
+    lynx = shutil.which("lynx")
+    if lynx:
+        r = subprocess.run([lynx, "-dump", "-stdin", "-force_html", "-width=78",
+                            "-assume_charset=utf-8", "-display_charset=utf-8",
+                            "-hiddenlinks=ignore", "-image_links=no"],
+                           input=src.encode("utf-8"), capture_output=True)
+        if r.returncode == 0:
+            return r.stdout.decode("utf-8", "replace")
+    p = _Text()
+    p.feed(src)
+    return html.unescape("".join(p.out))
+
+
+def part_text(part):
+    try:
+        return part.get_content()
+    except Exception:
+        payload = part.get_payload(decode=True) or b""
+        try:
+            return payload.decode(part.get_content_charset() or "utf-8", "replace")
+        except LookupError:  # a charset Python doesn't know, such as "x-unknown"
+            return payload.decode("utf-8", "replace")
+
+
+def is_attachment(part):
+    return part.get_content_disposition() == "attachment" or (
+        part.get_filename() and part.get_content_maintype() != "multipart")
+
+
+def body_and_attachments(m):
+    plain, htmls, atts = [], [], []
+    for part in m.walk():
+        if part.is_multipart():
+            continue
+        if is_attachment(part):
+            atts.append(part)
+        elif part.get_content_type() == "text/plain":
+            plain.append(part_text(part))
+        elif part.get_content_type() == "text/html":
+            htmls.append(part_text(part))
+    if plain and any(t.strip() for t in plain):
+        text = "\n\n".join(plain)
+    elif htmls:
+        text = "\n\n".join(html_to_text(h) for h in htmls)
+    else:
+        text = "(no text in this message)"
+    text = re.sub(r"[ \t]+\n", "\n", text.replace("\r\n", "\n"))
+    text = re.sub(r"\n{3,}", "\n\n", text).strip("\n")
+    return text, atts
+
+
+def pick(args, verb, newest_by_default=False):
+    """Message N, numbered as the last `mailhop list` showed it, so a fetch in
+    between never shifts the numbers. No N (where allowed): the newest."""
+    box = box_of(args)
+    msgs = messages(box)
+    if not args or not args[0].isdigit():
+        if not newest_by_default:
+            die(f"usage: mailhop {verb} N [sent|old]   (N from mailhop list)", 2)
+        if not msgs:
+            die(f"no messages in {box}")
+        return msgs[0]
+    n = int(args[0])
+    snap = STORE / f".list-{box}"
+    if snap.exists():
+        names = snap.read_text().split()
+        if 1 <= n <= len(names):
+            for p, m in msgs:
+                if p.name == names[n - 1]:
+                    return p, m
+    if not 1 <= n <= len(msgs):
+        die(f"there is no message {n} in {box} (it has {len(msgs)})")
+    return msgs[n - 1]
+
+
+def fetch_first():
+    """Bring new mail over before reading; if the host can't be reached, read what is here."""
+    try:
+        got = cmd_fetch(quiet=True)
+    except SystemExit:
+        print("(Could not reach the mail host; showing mail already on this Mac.)\n", file=sys.stderr)
+        return
+    n = got.get("inbox", 0)
+    if n:
+        print(f"(Fetched {n} new message{'s' if n != 1 else ''} from the mail host; removed there.)\n",
+              file=sys.stderr)
+
+
+def show(text):
+    if sys.stdout.isatty():
+        subprocess.run(["less", "-FRX"], input=text.encode("utf-8"))
+    else:
+        sys.stdout.write(text)
+
+
+def cmd_read(args):
+    box = box_of(args)
+    if box == "inbox":
+        fetch_first()
+    queue = []
+    if args and args[0].isdigit():
+        p, m = pick(args, "read")
+    else:
+        # No number: the oldest unseen message, then the rest wait their turn.
+        s = seen()
+        queue = [(p, m) for p, m in reversed(messages(box)) if p.name not in s]
+        if not queue:
+            print("No unseen messages." if box == "inbox" else f"No unseen messages in {box}.")
+            return
+        p, m = queue.pop(0)
+    show_message(p, m, args)
+    mark_seen(p)
+    if queue:
+        width = shutil.get_terminal_size((100, 20)).columns
+        print(f"\n{len(queue)} more unseen (mailhop read{'' if box == 'inbox' else ' ' + box}"
+              " shows the next):")
+        for q, qm in queue:
+            line = (f"  {number_of(q, box):4}  {local_date(qm, '%b %d'):6}  "
+                    f"{short_from(qm)[:24]:24}  {hdr(qm, 'Subject')}")
+            print(line[:width - 1])
+
+
+def show_message(p, m, args):
+    text, atts = body_and_attachments(m)
+    out = []
+    for h in ("From", "To", "Cc", "Date", "Subject"):
+        v = hdr(m, h)
+        if h == "Date":
+            v = local_date(m, "%a %b %d %Y  %-I:%M %p") or v
+        if v:
+            out.append(f"{h + ':':9}{v}")
+    out += ["", text, ""]
+    if atts:
+        box = box_of(args)
+        n = number_of(p, box)
+        sent = "" if box == "inbox" else f" {box}"
+        out.append(f"Attachments (mailhop save {n}{sent} puts them in ~/Downloads;"
+                   f" mailhop view {n} --preview opens pictures full size):")
+        for i, a in enumerate(atts, 1):
+            size = len(a.get_payload(decode=True) or b"")
+            out.append(f"  [{i}] {a.get_filename() or '(unnamed)'}  "
+                       f"{a.get_content_type()}, {size / 1024:,.0f} KB")
+        out.append("")
+        if sys.stdout.isatty():
+            for i, a in enumerate(atts, 1):
+                if a.get_content_maintype() == "image":
+                    pic = draw_picture(a.get_payload(decode=True) or b"")
+                    if pic:
+                        out += [f"[{i}] {a.get_filename() or ''}", pic, ""]
+    show("\n".join(out))
+
+
+def number_of(path, box):
+    """The number `mailhop save N` / `view N` will resolve to this message."""
+    snap = STORE / f".list-{box}"
+    names = snap.read_text().split() if snap.exists() else []
+    if path.name not in names:
+        names = [p.name for p, _ in messages(box)]
+        snap.write_text("\n".join(names) + "\n")
+    return names.index(path.name) + 1
+
+
+def draw_picture(data):
+    """A picture as colored text blocks, as wide as the terminal (chafa), for the pager."""
+    chafa = shutil.which("chafa")
+    if not chafa or not data:
+        return ""
+    cols = shutil.get_terminal_size((100, 30)).columns - 1
+    colors = "full" if os.environ.get("COLORTERM") in ("truecolor", "24bit") else "256"
+    r = subprocess.run([chafa, "-f", "symbols", f"--size={cols}x", "--animate=off",
+                        "--polite=on", "-c", colors, "-"], input=data, capture_output=True)
+    return r.stdout.decode("utf-8", "replace").rstrip() if r.returncode == 0 else ""
+
+
+def cmd_save(args):
+    _, m = pick(args, "save", newest_by_default=True)
+    _, atts = body_and_attachments(m)
+    if not atts:
+        print("That message has no attachments.")
+        return
+    dl = Path.home() / "Downloads"
+    for i, a in enumerate(atts, 1):
+        name = Path(a.get_filename() or f"attachment-{i}").name or f"attachment-{i}"
+        dest, k = dl / name, 1
+        while dest.exists():
+            dest, k = dl / f"{Path(name).stem}-{k}{Path(name).suffix}", k + 1
+        dest.write_bytes(a.get_payload(decode=True) or b"")
+        print(f"Saved {dest}")
+
+
+def cmd_view(args):
+    """Draw message N's pictures in the terminal, scaled to its width (chafa)."""
+    preview = "--preview" in args
+    args = [a for a in args if a != "--preview"]
+    _, m = pick(args, "view", newest_by_default=True)
+    want = int(args[1]) if len(args) > 1 and args[1].isdigit() else None
+    _, atts = body_and_attachments(m)
+    images = [(i, a) for i, a in enumerate(atts, 1)
+              if a.get_content_maintype() == "image" and (want is None or i == want)]
+    if not images:
+        print("No pictures to show" + (f" at attachment {want}." if want else " in that message."))
+        return
+    chafa = shutil.which("chafa")
+    if not chafa and not preview:
+        die("chafa is not installed (brew install chafa), or add --preview to open in Preview")
+    cols = shutil.get_terminal_size((100, 30)).columns
+    for i, a in images:
+        data = a.get_payload(decode=True) or b""
+        name = a.get_filename() or f"attachment-{i}"
+        if preview:
+            d = Path(tempfile.mkdtemp(prefix="mailhop-"))
+            f = d / Path(name).name
+            f.write_bytes(data)
+            subprocess.run(["open", "-a", "Preview", str(f)])
+            print(f"Opened [{i}] {name} in Preview")
+            continue
+        print(f"[{i}] {name}")
+        subprocess.run([chafa, f"--size={cols}x", "--animate=off", "-"], input=data)
+        print()
+
+
+# ---------------------------------------------------------------- writing
+
+def compose_on_host(draft):
+    """Copy a draft to the mail host, edit it in nano (Ctrl-T spell check), then NeoMutt's send screen."""
+    remote(f"mkdir -p ~/{RDIR}/drafts && chmod 700 ~/{RDIR}/drafts")
+    name = f"draft-{int(time.time())}.txt"
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
+        f.write(draft)
+        local = f.name
+    try:
+        if subprocess.run(["scp", "-q", local, f"{HOST}:{RDIR}/drafts/{name}"]).returncode:
+            die("could not copy the draft to the mail host")
+    finally:
+        os.unlink(local)
+    d = f"~/{RDIR}/drafts/{name}"
+    os.execvp("ssh", SSH + ["-t", HOST,
+              f"{UTF8} neomutt -F {RC} -e 'set edit_headers=yes' -E -H {d}; rm -f {d}"])
+
+
+def cmd_reply(args):
+    _, m = pick(args, "reply")
+    text, _ = body_and_attachments(m)
+    to = hdr(m, "Reply-To") or hdr(m, "From")
+    subj = hdr(m, "Subject")
+    if not re.match(r"(?i)re:", subj):
+        subj = "Re: " + subj
+    mid = hdr(m, "Message-ID")
+    refs = " ".join(x for x in (hdr(m, "References"), mid) if x)
+    head = [f"To: {to}", f"Subject: {subj}"]
+    if mid:
+        head += [f"In-Reply-To: {mid}", f"References: {refs}"]
+    quoted = "\n".join(("> " + l) if l else ">" for l in text.split("\n"))
+    who = short_from(m)
+    when = local_date(m, "%a %b %d %Y at %-I:%M %p")
+    compose_on_host("\n".join(head) + f"\n\n\n\nOn {when}, {who} wrote:\n{quoted}\n")
+
+
+def cmd_send(args):
+    compose_on_host(f"To: {', '.join(args)}\nSubject: \n\n\n")
+
+
+# ---------------------------------------------------------------- the rest
+
+def cmd_install():
+    remote(f"mkdir -p ~/{RDIR} && chmod 700 ~/{RDIR}")
+    files = [str(HERE / "remote" / f) for f in ("neomuttrc", "mailcap", "mailhop-take")]
+    # Who you are when you send, from ~/.config/mailhop/config (kept out of the repository).
+    q = lambda v: "".join("\\" + c if c in '\\"$`' else c for c in v)
+    ident = Path(tempfile.mkdtemp(prefix="mailhop-")) / "identity"
+    ident.write_text(f'set real_name = "{q(CONF.get("name", ""))}"\n'
+                     f'set from = "{q(CONF.get("from", HOST))}"\n')
+    files.append(str(ident))
+    if subprocess.run(["scp", "-q"] + files + [f"{HOST}:{RDIR}/"]).returncode:
+        die("copy to the mail host failed")
+    shutil.rmtree(ident.parent)
+    remote(f"chmod 700 ~/{RDIR}/mailhop-take")
+    print(f"Installed to {HOST}:~/{RDIR}/")
+
+
+def cmd_setup(args):
+    """mailhop setup USER@HOST "Your Name" [FROM-ADDRESS]"""
+    if not args or "@" not in args[0]:
+        die('usage: mailhop setup USER@HOST "Your Name" [FROM-ADDRESS]', 2)
+    host, name = args[0], (args[1] if len(args) > 1 else "")
+    sender = args[2] if len(args) > 2 else host
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG.parent.chmod(0o700)
+    keep = {k: v for k, v in CONF.items() if k == "store"}
+    lines = [f"host = {host}", f"name = {name}", f"from = {sender}"]
+    lines += [f"{k} = {v}" for k, v in keep.items()]
+    CONFIG.write_text("# mailhop settings (see README)\n" + "\n".join(lines) + "\n")
+    print(f"Wrote {CONFIG}. Next: mailhop install")
+
+
+def main():
+    args = sys.argv[1:]
+    cmd = args.pop(0) if args else ""
+    if cmd == "":
+        cmd_fetch()
+        print()
+        cmd_list()
+    elif cmd in ("fetch", "check"):
+        cmd_fetch()
+    elif cmd == "list":
+        cmd_list(box_of(args))
+    elif cmd == "read":
+        cmd_read(args)
+    elif cmd == "save":
+        cmd_save(args)
+    elif cmd == "view":
+        cmd_view(args)
+    elif cmd == "reply":
+        cmd_reply(args)
+    elif cmd == "send":
+        cmd_send(args)
+    elif cmd == "open":
+        need_host()
+        os.execvp("ssh", SSH + ["-t", HOST, f"{UTF8} neomutt -F {RC}"])
+    elif cmd == "install":
+        cmd_install()
+    elif cmd == "setup":
+        cmd_setup(args)
+    elif cmd in ("help", "-h", "--help"):
+        print(__doc__.strip())
+    else:
+        die(f"unknown command '{cmd}' (try: mailhop help)", 2)
+
+
+if __name__ == "__main__":
+    main()

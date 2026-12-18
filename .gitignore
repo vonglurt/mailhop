@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.DS_Store
+
+# Never commit mail, mailboxes, drafts or keys, even if one lands in this folder.
+*.eml
+*.mbox
+mbox
+dead.letter
+draft-*.txt
+id_*
+*.key
+*.pem
+.env
